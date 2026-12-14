@@ -1,19 +1,23 @@
 """REINFORCE policy-gradient agent for CartPole-v1 (NumPy only).
 
 The team's training script. It trains one small policy network per seed,
-evaluates the greedy policy, and appends one row per stage to
-"final output 2.csv" so every change is measured the same way.
+logs every episode to TensorBoard (runs/<stage>/seed_<n>), evaluates the
+greedy policy, and appends one row per stage to "final output 2.csv" so
+every change is measured the same way.
 """
 import csv
+import shutil
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 
 import gymnasium as gym
 import numpy as np
+from tensorboardX import SummaryWriter
 
 ROOT = Path(__file__).resolve().parent
 CSV_PATH = ROOT / "final output 2.csv"
+RUNS = ROOT / "runs"
 
 SEEDS = [0, 1, 2]
 EPISODES = 1000
@@ -101,7 +105,17 @@ def play_episode(env, policy, rng, seed, greedy=False):
     return np.array(states), np.array(actions), np.array(rewards)
 
 
-def train(seed, episodes=EPISODES, lr=LR):
+def log_episode(writer, ep, length, before, after, states):
+    """Write the episode length, policy entropy and weight-update size to TensorBoard."""
+    _, probs = forward(before, states)
+    entropy = -(probs * np.log(probs + 1e-12)).sum(axis=1).mean()
+    update = np.sqrt(sum(((after[k] - before[k]) ** 2).sum() for k in after))
+    writer.add_scalar("episode/length", length, ep)
+    writer.add_scalar("policy/entropy", float(entropy), ep)
+    writer.add_scalar("policy/update_size", float(update), ep)
+
+
+def train(seed, episodes=EPISODES, lr=LR, writer=None):
     """Train one policy from scratch; return its learning curve and greedy evaluation."""
     env = gym.make("CartPole-v1")
     rng = np.random.default_rng(seed)
@@ -111,18 +125,26 @@ def train(seed, episodes=EPISODES, lr=LR):
     for ep in range(episodes):
         states, actions, rewards = play_episode(env, policy, rng, seed * 10_000 + ep)
         returns = discounted_returns(rewards)
+        before = {k: v.copy() for k, v in policy.items()}
         optimizer.step(policy, policy_gradient(policy, states, actions, returns))
         curve.append(len(rewards))
+        if writer:
+            log_episode(writer, ep, len(rewards), before, policy, states)
     evals = [len(play_episode(env, policy, rng, 999_000 + k, greedy=True)[2])
              for k in range(EVAL_EPISODES)]
     return {"seed": seed, "curve": curve, "last100": float(np.mean(curve[-100:])),
             "eval": float(np.mean(evals)), "policy": policy}
 
 
-def random_baseline(episodes=100):
-    """Average episode length of a policy that picks actions uniformly at random."""
+def random_baseline(episodes=EPISODES):
+    """Average episode length of a policy that picks actions uniformly at random.
+
+    Also logged to TensorBoard as the run 0_random, the floor every stage must beat.
+    """
     env = gym.make("CartPole-v1")
     rng = np.random.default_rng(123)
+    shutil.rmtree(RUNS / "0_random", ignore_errors=True)
+    writer = SummaryWriter(str(RUNS / "0_random"))
     lengths = []
     for ep in range(episodes):
         env.reset(seed=500_000 + ep)
@@ -131,38 +153,28 @@ def random_baseline(episodes=100):
             _, _, terminated, truncated, _ = env.step(int(rng.integers(2)))
             done, n = terminated or truncated, n + 1
         lengths.append(n)
+        writer.add_scalar("episode/length", n, ep)
+    writer.close()
     return float(np.mean(lengths))
 
 
 # ---------------------------------------------------------------- experiment
-def run_experiment(seeds=SEEDS):
-    """Train every seed, print one line per seed, and return a summary."""
+def run_experiment(name, seeds=SEEDS):
+    """Train every seed, log each one to TensorBoard as runs/<name>/seed_<n>, return a summary."""
+    shutil.rmtree(RUNS / name, ignore_errors=True)
     start = time.time()
     runs = []
     for seed in seeds:
-        run = train(seed)
+        writer = SummaryWriter(str(RUNS / name / f"seed_{seed}"))
+        run = train(seed, writer=writer)
+        writer.close()
         status = "SOLVED" if min(run["last100"], run["eval"]) >= TARGET else "not solved"
         print(f"seed {seed}: last-100 mean {run['last100']:6.1f} · greedy eval {run['eval']:6.1f}  {status}")
         runs.append(run)
     seconds = round(time.time() - start, 1)
     solved = sum(min(r["last100"], r["eval"]) >= TARGET for r in runs)
-    print(f"Solved {solved}/{len(runs)} seeds in {seconds} s")
+    print(f"Solved {solved}/{len(runs)} seeds in {seconds} s · TensorBoard run: {name}")
     return {"runs": runs, "seconds": seconds, "solved": solved, "lr": LR}
-
-
-def plot_curves(summary, title=""):
-    import matplotlib.pyplot as plt
-    fig, ax = plt.subplots(figsize=(9, 3.5))
-    for run in summary["runs"]:
-        smooth = np.convolve(run["curve"], np.ones(20) / 20, mode="valid")
-        ax.plot(smooth, label=f"seed {run['seed']}")
-    ax.axhline(TARGET, color="gray", linestyle="--", label=f"target {TARGET}")
-    ax.set_xlabel("episode")
-    ax.set_ylabel("return (20-episode mean)")
-    ax.set_ylim(0, 520)
-    ax.set_title(title)
-    ax.legend(loc="upper left")
-    plt.show()
 
 
 def report(summary, stage, description):
